@@ -1,0 +1,46 @@
+name: NEWS-01 one-shot RSS probe
+on:
+  push:
+    branches: [sandbox/news-01-rss-probe]
+    paths: [.github/workflows/news-01-rss-probe.yml]
+permissions: {}
+jobs:
+  probe:
+    if: github.event.head_commit.message == 'Run NEWS-01 RSS probe once'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check the two public RSS feeds
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, urllib.request, urllib.error, xml.etree.ElementTree as ET
+          for source, url in (
+              ("Federal Reserve", "https://www.federalreserve.gov/feeds/press_monetary.xml"),
+              ("Cointelegraph", "https://cointelegraph.com/rss"),
+          ):
+              out = {"source": source}
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": "NEWS-01-RSS-Probe/1.0", "Accept": "application/rss+xml, application/xml, text/xml"})
+                  with urllib.request.urlopen(req, timeout=20) as response:
+                      out.update(status=response.status, final_url=response.url, content_type=response.headers.get("Content-Type"))
+                      raw = response.read(2_000_001)
+                  if len(raw) > 2_000_000:
+                      raise ValueError("Feed exceeded probe size limit")
+                  root = ET.fromstring(raw)
+                  entries = root.findall("./channel/item") or root.findall("./{*}entry")
+                  out.update(xml=root.tag, count=len(entries))
+                  if entries:
+                      entry = entries[0]
+                      link = entry.find("{*}link")
+                      out["example"] = {
+                          "title": entry.findtext("{*}title"),
+                          "link": (link.get("href") or link.text) if link is not None else None,
+                          "published": entry.findtext("{*}pubDate") or entry.findtext("{*}published"),
+                      }
+              except urllib.error.HTTPError as error:
+                  out.update(status=error.code, final_url=error.url, content_type=error.headers.get("Content-Type"), error=str(error))
+              except Exception as error:
+                  out.update(error=repr(error))
+              print(json.dumps(out, ensure_ascii=True), flush=True)
+          PY
