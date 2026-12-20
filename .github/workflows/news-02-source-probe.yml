@@ -1,0 +1,78 @@
+name: NEWS-02 public source qualification
+on:
+  push:
+    branches: [research/news-02-source-probe-20261220]
+    paths: [.github/workflows/news-02-source-probe.yml]
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Read and validate public feed metadata
+        run: |
+          python3 - <<'PY'
+          import concurrent.futures as cf
+          import datetime as dt
+          import email.utils as eu
+          import json
+          import urllib.parse as up
+          import urllib.request as ur
+          import xml.etree.ElementTree as ET
+          
+          sources = (
+              ("filecoin_status", "rss", "https://status.filecoin.io/history.rss"),
+              ("hedera_status", "json", "https://status.hedera.com/api/v2/incidents.json"),
+              ("avalanche_status", "rss", "https://status.avax.network/history.rss"),
+              ("aave_governance", "rss", "https://governance.aave.com/latest.rss"),
+              ("bls_cpi", "rss", "https://www.bls.gov/feed/cpi.rss"),
+              ("bls_jobs", "rss", "https://www.bls.gov/feed/empsit.rss"),
+          )
+          
+          def now():
+              return dt.datetime.now(dt.timezone.utc).isoformat()
+          
+          def valid(link, stamp):
+              if up.urlsplit(link).scheme != "https" or not up.urlsplit(link).hostname:
+                  return False
+              try:
+                  parsed = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+              except ValueError:
+                  try:
+                      parsed = eu.parsedate_to_datetime(stamp)
+                  except (ValueError, TypeError):
+                      return False
+              return parsed.tzinfo is not None
+          
+          def probe(source):
+              name, kind, url = source
+              out = {"source": name, "requested_utc": now()}
+              try:
+                  req = ur.Request(url, headers={"User-Agent": "NEWS-02 read-only feed qualification"})
+                  with ur.urlopen(req, timeout=12) as res:
+                      out.update(http=res.status, content_type=res.headers.get("Content-Type"), fetched_utc=now())
+                      if up.urlsplit(res.url).scheme != "https":
+                          raise ValueError("unexpected redirect")
+                      body = res.read(1500001)
+                  if len(body) > 1500000:
+                      raise ValueError("response too large")
+                  if kind == "json":
+                      d = json.loads(body)
+                      rows = [(x.get("shortlink") or url, x.get("created_at") or "") for x in d["incidents"]]
+                  else:
+                      if b"<!DOCTYPE" in body.upper():
+                          raise ValueError("unexpected XML doctype")
+                      root = ET.fromstring(body)
+                      if root.tag != "rss" or root.find("./channel") is None:
+                          raise ValueError("expected RSS")
+                      rows = [(x.findtext("link") or "", x.findtext("pubDate") or "") for x in root.findall("./channel/item")]
+                  ok = [(link, stamp) for link, stamp in rows if valid(link, stamp)]
+                  out.update(state="ok" if ok else "empty_or_missing_metadata", items=len(rows), timestamped_links=len(ok), sample=ok[0] if ok else None)
+              except Exception as exc:
+                  out.update(state="error", error=type(exc).__name__, http=getattr(exc,"code",out.get("http")))
+              return out
+          
+          with cf.ThreadPoolExecutor(max_workers=6) as pool:
+              for result in pool.map(probe, sources):
+                  print("NEWS02 " + json.dumps(result, ensure_ascii=True), flush=True)
+          PY
