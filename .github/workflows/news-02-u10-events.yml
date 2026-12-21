@@ -5,7 +5,8 @@ on:
     paths: [.github/workflows/news-02-u10-events.yml]
   schedule:
     - cron: '23 0,6,12,18 21-28 12 *'
-permissions: {}
+permissions:
+  contents: read
 concurrency:
   group: news-02-u10-events-${{ github.ref }}
   cancel-in-progress: false
@@ -15,12 +16,15 @@ jobs:
     timeout-minutes: 3
     steps:
       - name: Collect public event snapshots
+        env:
+          NEWS02_GITHUB_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PY'
           import concurrent.futures as cf
           import datetime as dt
           import email.utils as eu
           import json
+          import os
           import pathlib
           import re
           import urllib.error as ue
@@ -79,6 +83,9 @@ jobs:
               report={"asset":asset,"kind":kind,"source":url,"requested_utc":now().isoformat(),"records":[]}
               try:
                   req=ur.Request(url,headers={"User-Agent":"NEWS-02 public event pilot/1.0","Accept":"application/json,application/rss+xml,application/xml,text/xml"})
+                  if kind == "release" and up.urlsplit(url).hostname == "api.github.com":
+                      token = os.environ.get("NEWS02_GITHUB_TOKEN")
+                      if token: req.add_unredirected_header("Authorization", "Bearer " + token)
                   with ur.urlopen(req,timeout=12) as res:
                       report["http"]=res.status
                       if up.urlsplit(res.url).hostname!=up.urlsplit(url).hostname or up.urlsplit(res.url).scheme!="https":
@@ -105,6 +112,7 @@ jobs:
                   report.update(observed_utc=observed, state=("ok" if seen else "empty_or_filtered"), input_items=len(items),records=list(seen.values()))
               except Exception as e:
                   report.update(state="error", error=type(e).__name__, http=getattr(e,"code",report.get("http")))
+                  if isinstance(e,ue.HTTPError): report["rate_remaining"] = e.headers.get("X-RateLimit-Remaining")
               return report
           
           def self_check():
@@ -126,7 +134,7 @@ jobs:
           pack={"schema_version":1,"observed_utc":now().isoformat(),"note":"Snapshots, including backlog and repeated observations; not a list of fresh events or trade signals.", "sources":results}
           pathlib.Path("news-02-snapshot.json").write_text(json.dumps(pack,indent=2,ensure_ascii=True)+"\n",encoding="utf-8")
           for r in results:
-              print("NEWS02_SOURCE "+json.dumps({"asset":r["asset"],"http":r.get("http"),"state":r["state"],"items":len(r["records"])}),flush=True)
+              print("NEWS02_SOURCE "+json.dumps({"asset":r["asset"],"http":r.get("http"),"state":r["state"],"items":len(r["records"]),"rate_remaining":r.get("rate_remaining")}),flush=True)
           if all(r["state"]=="error" for r in results):
               raise SystemExit("All sources failed")
           PY
