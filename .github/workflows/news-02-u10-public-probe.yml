@@ -1,0 +1,83 @@
+name: NEWS-02 U10 public data probe
+on:
+  push:
+    branches: [research/news-02-source-probe-20261220]
+    paths: [.github/workflows/news-02-u10-public-probe.yml]
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Read public metadata without credentials
+        run: |
+          python3 - <<'PY'
+          from concurrent.futures import ThreadPoolExecutor
+          import json, urllib.parse as p, urllib.request as u, urllib.error as err
+          import xml.etree.ElementTree as et
+          from datetime import datetime, timezone
+          
+          def request(url, data=None):
+              headers = {"User-Agent": "NEWS-02 public source qualification", "Accept": "application/json,application/xml,text/xml"}
+              if data is not None:
+                  headers["Content-Type"] = "application/json"
+              with u.urlopen(u.Request(url, data, headers), timeout=12) as r:
+                  b = r.read(2_000_001)
+                  if len(b) > 2_000_000:
+                      raise ValueError("oversize response")
+                  return r.status, b
+          
+          def release(repo):
+              code, b = request("https://api.github.com/repos/" + repo + "/releases/latest")
+              x = json.loads(b)
+              return {"http": code, "tag": x["tag_name"], "published": x["published_at"], "url": x["html_url"]}
+          
+          def exchange():
+              names = "TWT PEPE BNB TRX AAVE AVAX FIL ALGO XRP HBAR".split()
+              symbols = [x + "USDT" for x in names]
+              code, b = request("https://data-api.binance.vision/api/v3/exchangeInfo?" + p.urlencode({"symbols": json.dumps(symbols,separators=(",",":"))}))
+              data = {x["symbol"]: {"status":x["status"],"spot":x["isSpotTradingAllowed"]} for x in json.loads(b)["symbols"]}
+              return {"http":code,"data":data,"returned_all":set(data)==set(symbols)}
+          
+          def tw_sitemap():
+              code, b = request("https://trustwallet.com/sitemap.xml")
+              if b"<!DOCTYPE" in b.upper():
+                  raise ValueError("unexpected doctype")
+              root = et.fromstring(b)
+              ns = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+              rows = [(x.findtext(ns+"loc"), x.findtext(ns+"lastmod")) for x in root]
+              blog = [x for x in rows if x[0] and p.urlsplit(x[0]).path.startswith("/blog/")]
+              return {"http":code,"items":len(rows),"blog_items":len(blog),"with_lastmod":sum(bool(x[1]) for x in blog),"sample":blog[0] if blog else None,"index":root.tag.endswith("sitemapindex")}
+          
+          def rpc(method, args):
+              code,b = request("https://ethereum-rpc.publicnode.com",json.dumps({"jsonrpc":"2.0","id":1,"method":method,"params":args}).encode())
+              d=json.loads(b)
+              if "result" not in d:
+                  return code,None,d.get("error",{}).get("code")
+              return code,d["result"],None
+          
+          def pepe():
+              code, header, error = rpc("eth_getBlockByNumber",["finalized",False])
+              if not header:
+                  return {"http":code,"rpc_error":error}
+              end=int(header["number"],16); start=end-19
+              topic="0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+              contract="0x6982508145454ce325ddbe47a25d4ec3d2311933"
+              code, rows,error = rpc("eth_getLogs",[{"fromBlock":hex(start),"toBlock":hex(end),"address":contract,"topics":[topic]}])
+              return {"http":code,"rpc_error":error,"from_block":start,"to_block":end,"last_block_utc":datetime.fromtimestamp(int(header["timestamp"],16),timezone.utc).isoformat(),"logs":len(rows) if rows is not None else None}
+          
+          tasks = [(name,lambda repo=repo:release(repo)) for name,repo in [
+              ("BNB_releases","bnb-chain/bsc"),("TRX_releases","tronprotocol/java-tron"),
+              ("ALGO_releases","algorand/go-algorand"),("XRP_releases","XRPLF/xrpld"),
+              ("TWT_wallet_core_releases","trustwallet/wallet-core")]]
+          tasks += [("TWT_sitemap",tw_sitemap),("Binance_spot_presence",exchange),("PEPE_transfers",pepe)]
+          def run(task):
+              name,f=task
+              try: result=f()
+              except err.HTTPError as e: result={"http":e.code,"error":"HTTPError"}
+              except Exception as e: result={"error":type(e).__name__}
+              return {"source":name,**result}
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              for result in pool.map(run,tasks):
+                  print("NEWS02U10 "+json.dumps(result),flush=True)
+          PY
