@@ -1,148 +1,99 @@
-name: NEWS-02 U10 event collection
+name: NEWS-02 U10 V2 TEST
+run-name: NEWS02 V2 TEST ${{ inputs.window_start }} / ${{ inputs.window_stop }}
+# No scheduled triggers. Research branch pushes can run offline unit tests only.
+# Explicit owner approval is required before a finite future schedule is added.
 on:
   push:
-    branches: [main, research/news-02-source-probe-20261220]
-    paths: [.github/workflows/news-02-u10-events.yml]
-  schedule:
-    - cron: '23 0,6,12,18 21-28 12 *'
+    branches: ['research/news-02-v2-*']
+    paths:
+      - .github/workflows/news-02-u10-events.yml
+      - scripts/news02_*.py
+      - tests/test_news02_v2*.py
+  workflow_dispatch:
+    inputs:
+      window_start:
+        description: 'Bounded TEST window start UTC (YYYY-MM-DDTHH:MM:SSZ; six-hour boundary)'
+        required: true
+        type: string
+      window_stop:
+        description: 'Bounded TEST window stop UTC (max 8 days)'
+        required: true
+        type: string
+      bootstrap:
+        description: 'First same-window run ONLY: create empty dedup checkpoint'
+        default: false
+        type: boolean
+        required: true
 permissions:
   contents: read
+  actions: read
 concurrency:
-  group: news-02-u10-events-${{ github.ref }}
+  group: news-02-u10-v2-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  collect:
+  offline-test:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/research/news-02-v2-')
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - name: Collect public event snapshots
+      - name: Check out current TEST branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Local contracts (no network)
+        run: python3 -m unittest discover -s tests -p 'test_news02_v2*.py' -v
+  collect-test:
+    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/research/news-02-v2-') && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      NEWS02_START: ${{ inputs.window_start }}
+      NEWS02_STOP: ${{ inputs.window_stop }}
+      NEWS02_BOOTSTRAP: ${{ inputs.bootstrap }}
+    steps:
+      - name: Check out current TEST branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Local contracts (no network)
+        run: python3 -m unittest discover -s tests -p 'test_news02_v2*.py' -v
+      - name: Restore immediately preceding TEST checkpoint
+        id: restore
         env:
           NEWS02_GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
+          set -euo pipefail
+          args=()
+          if [[ "$NEWS02_BOOTSTRAP" == 'true' ]]; then args+=(--bootstrap); fi
+          python3 scripts/news02_restore.py --start "$NEWS02_START" --stop "$NEWS02_STOP" --out news02-restore "${args[@]}"
           python3 - <<'PY'
-          import concurrent.futures as cf
-          import datetime as dt
-          import email.utils as eu
-          import json
-          import os
-          import pathlib
-          import re
-          import urllib.error as ue
-          import urllib.parse as up
-          import urllib.request as ur
-          import xml.etree.ElementTree as et
-          
-          SOURCES = [
-              ("FIL", "status_rss", "https://status.filecoin.io/history.rss"),
-              ("HBAR", "status_json", "https://status.hedera.com/api/v2/incidents.json"),
-              ("AVAX", "status_rss", "https://status.avax.network/history.rss"),
-              ("AAVE", "governance", "https://governance.aave.com/latest.rss"),
-              ("BNB", "release", "https://api.github.com/repos/bnb-chain/bsc/releases?per_page=8"),
-              ("TRX", "release", "https://api.github.com/repos/tronprotocol/java-tron/releases?per_page=8"),
-              ("ALGO", "release", "https://api.github.com/repos/algorand/go-algorand/releases?per_page=8"),
-              ("XRP", "release", "https://api.github.com/repos/XRPLF/xrpld/releases?per_page=8"),
-          ]
-          UTC = dt.timezone.utc
-          START = dt.datetime(2026, 12, 21, tzinfo=UTC)
-          STOP = dt.datetime(2026, 12, 29, tzinfo=UTC)
-          def now(): return dt.datetime.now(UTC)
-          def stamp(value):
-              if not value: return None
-              try: d = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
-              except ValueError:
-                  try: d = eu.parsedate_to_datetime(value)
-                  except (TypeError, ValueError): return None
-              return d.astimezone(UTC).isoformat() if d.tzinfo else None
-          
-          def normalize(asset, kind, src, observed, title, link, date, ident=None, updated=None, status=None):
-              title = " ".join((title or "").split())[:280]
-              if not title or not link: return None
-              try: u=up.urlsplit(link)
-              except ValueError: return None
-              host=up.urlsplit(src).hostname
-              allowed=({"github.com"} if kind == "release" else
-                       {"status.hedera.com","stspg.io"} if kind == "status_json" else {host})
-              if u.scheme != "https" or u.hostname not in allowed or u.username or u.password: return None
-              if kind.startswith("status") and re.search(r"test.?net|calibration|fuji|previewnet|devnet",title,re.I): return None
-              time=stamp(date)
-              c=up.urlunsplit((u.scheme,u.netloc,u.path.rstrip("/"),"",""))
-              if kind=="governance":
-                  m=re.match(r"/t/(?:[^/]+/)?(\d+)(?:/|$)",u.path)
-                  if not m: return None
-                  ident=m.group(1)
-              scope = ("mainnet" if re.search(r"main.?net|primary network",title,re.I) else "unspecified") if kind.startswith("status") else None
-              time_type = ("future_source_time" if time and time>observed else
-                           "rss_source_time_unqualified" if kind=="status_rss" else
-                           "source_publication_or_creation" if time else "missing")
-              return {"asset":asset,"kind":kind,"id":str(ident or c),"title":title,"url":c,
-                      "source_utc":time,"source_time_type":time_type,"observed_utc":observed,
-                      "updated_utc":stamp(updated),"reported_status":status,"scope":scope}
-          
-          def fetch(source):
-              asset,kind,url=source
-              report={"asset":asset,"kind":kind,"source":url,"requested_utc":now().isoformat(),"records":[]}
-              try:
-                  req=ur.Request(url,headers={"User-Agent":"NEWS-02 public event pilot/1.0","Accept":"application/json,application/rss+xml,application/xml,text/xml"})
-                  if kind == "release" and up.urlsplit(url).hostname == "api.github.com":
-                      token = os.environ.get("NEWS02_GITHUB_TOKEN")
-                      if token: req.add_unredirected_header("Authorization", "Bearer " + token)
-                  with ur.urlopen(req,timeout=12) as res:
-                      report["http"]=res.status
-                      if up.urlsplit(res.url).hostname!=up.urlsplit(url).hostname or up.urlsplit(res.url).scheme!="https":
-                          raise ValueError("unexpected redirect")
-                      body=res.read(1_500_001)
-                  if len(body)>1_500_000: raise ValueError("oversize response")
-                  observed=now().isoformat()
-                  if kind=="release":
-                      items=json.loads(body)
-                      rows=[(x.get("name") or x["tag_name"],x["html_url"],x.get("published_at"),x["id"]) for x in items if not x["draft"] and not x["prerelease"]]
-                  elif kind=="status_json":
-                      items=json.loads(body)["incidents"]
-                      rows=[(x.get("name"),x.get("shortlink") or "https://status.hedera.com/incidents/"+x["id"],x.get("created_at"),x["id"],x.get("updated_at"),x.get("status")) for x in items]
-                  else:
-                      if re.search(rb"<!\s*(?:DOCTYPE|ENTITY)",body,re.I): raise ValueError("unsafe XML declaration")
-                      root=et.fromstring(body)
-                      if root.tag!="rss" or root.find("./channel") is None: raise ValueError("unexpected format")
-                      items=root.findall("./channel/item")
-                      rows=[(x.findtext("title"),x.findtext("link"),x.findtext("pubDate")) for x in items]
-                  seen={}
-                  for row in rows:
-                      x=normalize(asset,kind,url,observed,*row)
-                      if x and x["id"] not in seen: seen[x["id"]]=x
-                  report.update(observed_utc=observed, state=("ok" if seen else "empty_or_filtered"), input_items=len(items),records=list(seen.values()))
-              except Exception as e:
-                  report.update(state="error", error=type(e).__name__, http=getattr(e,"code",report.get("http")))
-                  if isinstance(e,ue.HTTPError): report["rate_remaining"] = e.headers.get("X-RateLimit-Remaining")
-              return report
-          
-          def self_check():
-              current="2026-12-21T09:00:00+00:00"
-              args=("FIL","status_rss",SOURCES[0][2],current)
-              assert normalize(*args,"CalibrationNet", "https://status.filecoin.io/incidents/example", None) is None
-              assert normalize(*args,"Mainnet","https://example.com/no",None) is None
-              f=normalize(*args,"Mainnet maintenance", "https://status.filecoin.io/incidents/example","Mon, 28 Dec 2026 00:00:00 +0000")
-              assert f["scope"]=="mainnet" and f["source_time_type"]=="future_source_time"
-              g=normalize("AAVE","governance",SOURCES[3][2],current,"Vote","https://governance.aave.com/t/example/123/4","2026-12-20T20:00:00Z")
-              assert g["id"]=="123"
-          
-          self_check()
-          if not START<=now()<STOP:
-              print("Outside NEWS-02 pilot; no requests",flush=True)
-              raise SystemExit(0)
-          with cf.ThreadPoolExecutor(max_workers=4) as pool:
-              results=list(pool.map(fetch,SOURCES))
-          pack={"schema_version":1,"observed_utc":now().isoformat(),"note":"Snapshots, including backlog and repeated observations; not a list of fresh events or trade signals.", "sources":results}
-          pathlib.Path("news-02-snapshot.json").write_text(json.dumps(pack,indent=2,ensure_ascii=True)+"\n",encoding="utf-8")
-          for r in results:
-              print("NEWS02_SOURCE "+json.dumps({"asset":r["asset"],"http":r.get("http"),"state":r["state"],"items":len(r["records"]),"rate_remaining":r.get("rate_remaining")}),flush=True)
-          if all(r["state"]=="error" for r in results):
-              raise SystemExit("All sources failed")
+          import json,os
+          from pathlib import Path
+          x=json.loads(Path('news02-restore/restore.json').read_text())
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+              f.write("artifact=news02-v2-"+x['window']['id']+"\n")
           PY
-      - name: Save snapshot
-        if: always() && hashFiles('news-02-snapshot.json') != ''
+      - name: Bounded collection (skip complete slot, retry only failed sources)
+        env:
+          NEWS02_GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -f news02-restore/checkpoint.json ]]; then
+            args+=(--checkpoint news02-restore/checkpoint.json)
+          elif [[ "$NEWS02_BOOTSTRAP" == 'true' ]]; then
+            args+=(--bootstrap)
+          else
+            echo 'Checkpoint unavailable; no collection or output' >&2; exit 2
+          fi
+          python3 scripts/news02_v2.py collect --start "$NEWS02_START" --stop "$NEWS02_STOP" --out news02-out "${args[@]}"
+      - name: Persist TEST checkpoint and compact result
+        if: always() && hashFiles('news02-out/state.json') != '' && hashFiles('news02-out/report.json') != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: news-02-u10-${{ github.run_id }}
-          path: news-02-snapshot.json
+          name: ${{ steps.restore.outputs.artifact }}
+          path: news02-out/
           retention-days: 30
           if-no-files-found: error
